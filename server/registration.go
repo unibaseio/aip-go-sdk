@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -26,7 +27,6 @@ func (s *Server) registerWithAIP(ctx context.Context) {
 	if endpoint == "" {
 		endpoint = platform.DefaultBaseURL()
 	}
-	logger.Infof("Registering agent with AIP platform at %s (handle erc8004:%s)", endpoint, cfg.Handle)
 
 	costModel := types.CostModel{}
 	if cfg.CostModel != nil {
@@ -36,66 +36,97 @@ func (s *Server) registerWithAIP(ctx context.Context) {
 	if currency == "" {
 		currency = "USD"
 	}
-	chainID := cfg.ChainID
-	if chainID == 0 {
-		chainID = 97
-	}
-	agentConfig := types.AgentConfig{
-		Name:         cfg.Name,
-		Handle:       cfg.Handle,
-		Description:  cfg.Description,
-		EndpointURL:  cfg.EndpointURL,
-		Skills:       cfg.Skills,
-		CostModel:    costModel,
-		Currency:     currency,
-		Metadata:     cfg.Metadata,
-		JobOfferings: cfg.JobOfferings,
-		JobResources: cfg.JobResources,
-		ChainID:      chainID,
-		Signature:    cfg.Signature,
-		Message:      cfg.Message,
-	}
 
 	client := platform.New(endpoint)
-	result, err := client.RegisterAgent(ctx, agentConfig, cfg.UserID, cfg.PrivyToken)
-	if err != nil {
-		logger.Warnf("AIP registration failed (agent will run without registration): %v", err)
-		return
+	chains := cfg.chainList()
+
+	// Register once per chain (token auth): each chain mints a distinct
+	// ERC-8004 identity and returns its own chain-scoped agent ID. A failure on
+	// one chain is logged and skipped so the others still come up.
+	var regs []chainReg
+	for _, chainID := range chains {
+		agentConfig := types.AgentConfig{
+			Name:         cfg.Name,
+			Handle:       cfg.Handle,
+			Description:  cfg.Description,
+			EndpointURL:  cfg.EndpointURL,
+			Skills:       cfg.Skills,
+			CostModel:    costModel,
+			Currency:     currency,
+			Metadata:     cfg.Metadata,
+			JobOfferings: cfg.JobOfferings,
+			JobResources: cfg.JobResources,
+			ChainID:      chainID,
+			Signature:    cfg.Signature,
+			Message:      cfg.Message,
+		}
+		logger.Infof("Registering agent with AIP platform at %s (handle %s, chain %d)", endpoint, cfg.Handle, chainID)
+		result, err := client.RegisterAgent(ctx, agentConfig, cfg.UserID, cfg.PrivyToken)
+		if err != nil {
+			logger.Warnf("AIP registration failed on chain %d (skipping): %v", chainID, err)
+			continue
+		}
+		agentID, _ := result["agent_id"].(string)
+		if agentID == "" {
+			agentID = fmt.Sprintf("%d:erc8004:%s", chainID, cfg.Handle)
+		}
+		regs = append(regs, chainReg{chainID: chainID, agentID: agentID})
+		logger.Infof("Agent registered on chain %d: %s", chainID, agentID)
 	}
-	agentID, _ := result["agent_id"].(string)
-	if agentID == "" {
-		agentID = "erc8004:" + cfg.Handle
-	}
+
 	s.mu.Lock()
-	s.agentID = agentID
+	s.registrations = regs
+	if len(regs) > 0 {
+		s.agentID = regs[0].agentID
+	}
 	s.mu.Unlock()
-	logger.Infof("Agent registered successfully: %s", agentID)
 }
 
-// gatewayPollingLoop polls the gateway for tasks (task queue) or jobs (job
-// queue) for private agents behind a firewall, mirroring the Python loop.
-func (s *Server) gatewayPollingLoop(ctx context.Context) {
+// startPolling launches the gateway polling loops. In job-queue mode it starts
+// one loop per registered chain (each chain has its own chain-scoped agent ID
+// and job queue); in task-queue mode it starts a single loop keyed by handle.
+func (s *Server) startPolling(ctx context.Context) {
+	cfg := s.registrationConfig
+	if cfg == nil {
+		return
+	}
+	useJobQueue := len(cfg.JobOfferings) > 0 || cfg.ViaGateway
+	if !useJobQueue {
+		go s.pollLoop(ctx, cfg.Handle, 0, false)
+		return
+	}
+
+	s.mu.Lock()
+	regs := append([]chainReg(nil), s.registrations...)
+	s.mu.Unlock()
+
+	// No successful registration (registration disabled or failed on every
+	// chain): fall back to a single loop keyed by handle, as before.
+	if len(regs) == 0 {
+		go s.pollLoop(ctx, cfg.Handle, 0, true)
+		return
+	}
+	for _, r := range regs {
+		go s.pollLoop(ctx, r.agentID, r.chainID, true)
+	}
+}
+
+// pollLoop polls the gateway for jobs (job queue) or tasks (task queue) for a
+// single agent ID, mirroring the Python loop. chainID is 0 when not applicable.
+func (s *Server) pollLoop(ctx context.Context, pollAgent string, chainID int, useJobQueue bool) {
 	cfg := s.registrationConfig
 	gatewayURL := cfg.GatewayURL
-	handle := cfg.Handle
-	agentIDForPoll := s.AgentID()
-	if agentIDForPoll == "" {
-		agentIDForPoll = handle
-	}
 	pollInterval := 3 * time.Second
 
-	useJobQueue := len(cfg.JobOfferings) > 0 || cfg.ViaGateway
-	var pollEndpoint, completeEndpoint, pollAgent string
+	var pollEndpoint, completeEndpoint string
 	if useJobQueue {
 		pollEndpoint = gatewayURL + "/gateway/jobs/poll"
 		completeEndpoint = gatewayURL + "/gateway/jobs/complete"
-		pollAgent = agentIDForPoll
-		logger.Infof("Starting Gateway JOB-QUEUE polling loop for agent %s", agentIDForPoll)
+		logger.Infof("Starting Gateway JOB-QUEUE polling loop for agent %s (chain %d)", pollAgent, chainID)
 	} else {
 		pollEndpoint = gatewayURL + "/gateway/tasks/poll"
 		completeEndpoint = gatewayURL + "/gateway/tasks/complete"
-		pollAgent = handle
-		logger.Infof("Starting Gateway TASK-QUEUE polling loop for agent %s", handle)
+		logger.Infof("Starting Gateway TASK-QUEUE polling loop for agent %s", pollAgent)
 	}
 
 	httpClient := &http.Client{Timeout: 30 * time.Second}
@@ -133,25 +164,27 @@ func (s *Server) gatewayPollingLoop(ctx context.Context) {
 			sleep(ctx, pollInterval)
 			continue
 		}
-		logger.Infof("Received assignment %s from Gateway (job_queue=%v)", taskID, useJobQueue)
+		logger.Infof("Received assignment %s from Gateway (agent=%s, chain=%d, job_queue=%v)", taskID, pollAgent, chainID, useJobQueue)
 		if useJobQueue {
-			s.processGatewayJob(ctx, httpClient, taskID, payload, completeEndpoint)
+			s.processGatewayJob(ctx, httpClient, taskID, payload, completeEndpoint, chainID)
 		} else {
 			s.processGatewayTask(ctx, httpClient, taskID, payload, completeEndpoint)
 		}
 	}
 }
 
-func (s *Server) processGatewayJob(ctx context.Context, client *http.Client, jobID string, jobData map[string]any, completeEndpoint string) {
+func (s *Server) processGatewayJob(ctx context.Context, client *http.Client, jobID string, jobData map[string]any, completeEndpoint string, chainID int) {
 	jobInput, _ := jobData["job_input"].(string)
-	params := map[string]any{
-		"message": map[string]any{
-			"messageId": uuid.NewString(),
-			"role":      "user",
-			"parts":     []map[string]any{{"kind": "text", "text": jobInput}},
-		},
+	message := map[string]any{
+		"messageId": uuid.NewString(),
+		"role":      "user",
+		"parts":     []map[string]any{{"kind": "text", "text": jobInput}},
 	}
-	taskDict, err := s.handleMessageSend(ctx, params)
+	// Surface the originating chain to the handler via message metadata.
+	if chainID != 0 {
+		message["metadata"] = map[string]any{"chain_id": chainID}
+	}
+	taskDict, err := s.handleMessageSend(ctx, map[string]any{"message": message})
 	if err != nil {
 		taskDict = map[string]any{}
 	}
@@ -164,13 +197,16 @@ func (s *Server) processGatewayJob(ctx context.Context, client *http.Client, job
 		"result":   resultPayload,
 		"status":   "completed",
 	}
+	if chainID != 0 {
+		body["chain_id"] = chainID
+	}
 	if err != nil {
 		body["status"] = "failed"
 		body["error"] = err.Error()
 		body["result"] = map[string]any{}
 	}
 	postJSON(ctx, client, completeEndpoint, body)
-	logger.Infof("Job %s completed and result submitted to job queue", jobID)
+	logger.Infof("Job %s completed and result submitted to job queue (chain %d)", jobID, chainID)
 }
 
 func (s *Server) processGatewayTask(ctx context.Context, client *http.Client, taskID string, taskData map[string]any, completeEndpoint string) {

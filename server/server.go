@@ -42,13 +42,33 @@ type RegistrationConfig struct {
 	EndpointURL  string
 	GatewayURL   string
 	ViaGateway   bool
-	ChainID      int
+	ChainID      int   // single-chain shorthand; used when ChainIDs is empty
+	ChainIDs     []int // register on (and poll) multiple chains at once
 	Currency     string
 	Skills       []types.SkillConfig
 	CostModel    *types.CostModel
 	Metadata     map[string]any
 	JobOfferings []types.AgentJobOffering
 	JobResources []types.AgentJobResource
+}
+
+// chainList returns the chains to register on: ChainIDs when set, otherwise the
+// single ChainID (defaulting to 97, BSC testnet).
+func (c *RegistrationConfig) chainList() []int {
+	if len(c.ChainIDs) > 0 {
+		return c.ChainIDs
+	}
+	id := c.ChainID
+	if id == 0 {
+		id = 97
+	}
+	return []int{id}
+}
+
+// chainReg records the agent ID assigned by the platform for one chain.
+type chainReg struct {
+	chainID int
+	agentID string
 }
 
 // Server is an A2A-compliant server exposing a single agent.
@@ -60,11 +80,12 @@ type Server struct {
 	registrationConfig *RegistrationConfig
 	autoRegister       bool
 
-	mu        sync.Mutex
-	tasks     map[string]*a2a.Task
-	taskOrder []string // insertion order, for FIFO eviction
-	maxTasks  int
-	agentID   string
+	mu            sync.Mutex
+	tasks         map[string]*a2a.Task
+	taskOrder     []string // insertion order, for FIFO eviction
+	maxTasks      int
+	agentID       string     // primary (first-chain) agent ID, for AgentID()
+	registrations []chainReg // per-chain agent IDs from registration
 
 	pollCancel context.CancelFunc
 }
@@ -172,7 +193,7 @@ func (s *Server) Run(ctx context.Context) error {
 		// the gateway job QUEUE (pull), not by pushing to the endpoint — an
 		// endpoint-only agent would leave those jobs pending forever.
 		if cfg := s.registrationConfig; cfg != nil && cfg.GatewayURL != "" && (cfg.EndpointURL == "" || cfg.ViaGateway) {
-			s.gatewayPollingLoop(pollCtx)
+			s.startPolling(pollCtx)
 		} else {
 			pollCancel()
 		}

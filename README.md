@@ -130,6 +130,7 @@ srv := wrappers.ExposeAsA2A(wrappers.ExposeOptions{
     AIPEndpoint:  "https://api.aip.unibase.com",
     GatewayURL:   "https://gateway.aip.unibase.com",
     ChainID:      97,                        // 97=BSC testnet, 56=BSC mainnet, 8453=Base, 84532=Base Sepolia
+    // ChainIDs: []int{56, 8453, 97, 84532}, // register + poll several chains at once (see below)
     CostModel:    &types.CostModel{BaseCallFee: &base},
     JobOfferings: jobOfferings,              // see below
     EndpointURL:  "",                        // "" => POLLING; a URL => PUSH
@@ -137,6 +138,29 @@ srv := wrappers.ExposeAsA2A(wrappers.ExposeOptions{
 }, handler, nil)
 srv.Run(ctx)
 ```
+
+### Multiple chains from one service
+
+Set `ChainIDs` (a list) instead of the single `ChainID` to register the same
+agent on several chains at once and serve all of their job queues from one
+process:
+
+```go
+ChainIDs: []int{56, 8453, 97, 84532}, // BSC, Base, BSC testnet, Base Sepolia
+```
+
+The server registers once per chain (each mints its own ERC-8004 identity and
+returns a distinct chain-scoped agent ID) and starts one gateway **job-queue
+polling loop per chain**, all feeding the same handler. A registration failure
+on one chain is logged and skipped — the others still come up. The originating
+chain is passed to the handler via the message metadata (`chain_id`) and echoed
+back on job completion, so per-chain settlement works. `ChainID` remains the
+single-chain shorthand and is used only when `ChainIDs` is empty.
+
+> This is a client-side fan-out over the existing per-chain registration and
+> gateway APIs — it needs the ERC-8004 registry deployed on each chain and your
+> auth token authorized to mint there. Registration uses the Privy/Bearer token
+> (token auth); per-chain wallet-key signing is not yet wired.
 
 | Knob | Effect |
 | --- | --- |

@@ -43,7 +43,8 @@ type ExposeOptions struct {
 	Currency     string
 	EndpointURL  string
 	Metadata     map[string]any
-	ChainID      int
+	ChainID      int   // single-chain shorthand; ignored when ChainIDs is set
+	ChainIDs     []int // register on (and poll) multiple chains at once
 	JobOfferings []types.AgentJobOffering
 	JobResources []types.AgentJobResource
 }
@@ -189,6 +190,7 @@ func ExposeAsA2A(opts ExposeOptions, handler server.TextHandler, streamHandler s
 			GatewayURL:   opts.GatewayURL,
 			ViaGateway:   opts.ViaGateway,
 			ChainID:      opts.ChainID,
+			ChainIDs:     opts.ChainIDs,
 			Currency:     opts.Currency,
 			Skills:       skillConfigs(opts.Skills),
 			CostModel:    &costModel,
