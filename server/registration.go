@@ -190,23 +190,35 @@ func (s *Server) processGatewayJob(ctx context.Context, client *http.Client, job
 	}
 	agentText := extractAgentText(taskDict)
 	resultPayload := map[string]any{"response": agentText, "task": taskDict}
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	}
+	body := jobCompletionBody(jobID, jobData["agent_id"], resultPayload, chainID, errMsg)
+	postJSON(ctx, client, completeEndpoint, body)
+	logger.Infof("Job %s completed and result submitted to job queue (chain %d)", jobID, chainID)
+}
 
+// jobCompletionBody builds the POST /gateway/jobs/complete request body. When
+// errMsg is non-empty the job is reported failed with an empty result; chain_id
+// is included only for multi-chain (chainID != 0). This is the SDK→gateway wire
+// contract, mirrored across the Go/Python/TS SDKs (see contracts/fixtures).
+func jobCompletionBody(jobID string, agentID any, result map[string]any, chainID int, errMsg string) map[string]any {
 	body := map[string]any{
 		"job_id":   jobID,
-		"agent_id": jobData["agent_id"],
-		"result":   resultPayload,
+		"agent_id": agentID,
+		"result":   result,
 		"status":   "completed",
 	}
 	if chainID != 0 {
 		body["chain_id"] = chainID
 	}
-	if err != nil {
+	if errMsg != "" {
 		body["status"] = "failed"
-		body["error"] = err.Error()
+		body["error"] = errMsg
 		body["result"] = map[string]any{}
 	}
-	postJSON(ctx, client, completeEndpoint, body)
-	logger.Infof("Job %s completed and result submitted to job queue (chain %d)", jobID, chainID)
+	return body
 }
 
 func (s *Server) processGatewayTask(ctx context.Context, client *http.Client, taskID string, taskData map[string]any, completeEndpoint string) {

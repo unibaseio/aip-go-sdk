@@ -15,6 +15,11 @@ will silently break.
 | `job_offering.json` | `types.AgentJobOffering` | `AgentJobOffering.model_dump(by_alias=True)` |
 | `aip_metadata.json` | `messaging.AIPMetadata.ToMap()` | `AIPMetadata.to_dict()` |
 | `a2a_message.json` | `a2a.Message` (a2a-go) | `a2a.types.Message.model_dump()` |
+| `job_completion.json` | `server.jobCompletionBody(...)` | `server.job_completion_body(...)` (TS: `jobCompletionBody`) |
+
+The `job_completion` fixture covers the SDK→gateway `/gateway/jobs/complete`
+body, including the multi-chain `chain_id` field, so every SDK reports job
+results (and the originating chain) to the gateway identically.
 
 ## How it's enforced
 
