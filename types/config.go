@@ -216,8 +216,8 @@ func (c AgentConfig) ToAgentCard(agentID, registryAddress string) AgentCard {
 		Active:      true,
 		Version:     "1.0.0",
 		Services: []AgentService{
-			{Name: "A2A", Endpoint: a2aEndpoint, A2ASkills: skillNames},
-			{Name: "web", Endpoint: url},
+			{Name: "A2A", Endpoint: a2aEndpoint, Version: "1.0.0", A2ASkills: skillNames},
+			{Name: "web", Endpoint: url, Version: "1.0.0"},
 		},
 		Registrations:      registrations,
 		SupportedTrust:     DefaultSupportedTrust(),
@@ -244,13 +244,15 @@ func (c AgentConfig) ToRegistrationMap() map[string]any {
 		skills = append(skills, s.ToMap())
 		tasks = append(tasks, map[string]any{"name": s.Name, "description": s.Description})
 	}
-	jobOfferings := c.JobOfferings
-	if jobOfferings == nil {
-		jobOfferings = []AgentJobOffering{}
+	// No endpoint is null, not "": the agent polls the gateway for work.
+	var endpointURL any
+	if c.EndpointURL != "" {
+		endpointURL = c.EndpointURL
 	}
-	jobResources := c.JobResources
-	if jobResources == nil {
-		jobResources = []AgentJobResource{}
+
+	metadata := c.Metadata
+	if metadata == nil {
+		metadata = map[string]any{}
 	}
 
 	out := map[string]any{
@@ -260,10 +262,10 @@ func (c AgentConfig) ToRegistrationMap() map[string]any {
 		"tasks":        tasks,
 		"cost_model":   c.CostModel.ToMap(),
 		"price":        map[string]any{"amount": c.Price(), "currency": c.Currency},
-		"jobOfferings": jobOfferings,
-		"jobResources": jobResources,
-		"metadata":     c.Metadata,
-		"endpoint_url": c.EndpointURL,
+		"jobOfferings": orEmpty(c.JobOfferings),
+		"jobResources": orEmpty(c.JobResources),
+		"metadata":     metadata,
+		"endpoint_url": endpointURL,
 		"chain_id":     c.ChainID,
 	}
 	// Token-less auth: the platform recovers the wallet from the signature.
@@ -276,24 +278,11 @@ func (c AgentConfig) ToRegistrationMap() map[string]any {
 	return out
 }
 
-// AgentGroupConfig configures an agent group with intelligent routing.
-type AgentGroupConfig struct {
-	Name           string         `json:"name"`
-	Description    string         `json:"description,omitempty"`
-	MemberAgentIDs []string       `json:"member_agent_ids"`
-	Price          float64        `json:"price"`
-	Currency       string         `json:"currency"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
-}
-
-// ToRegistrationMap converts to the AIP group registration format.
-func (g AgentGroupConfig) ToRegistrationMap() map[string]any {
-	handle := strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(g.Name), " ", "_"), "-", "_")
-	return map[string]any{
-		"group_name":       handle,
-		"display_name":     g.Name,
-		"member_agent_ids": g.MemberAgentIDs,
-		"price":            map[string]any{"amount": g.Price, "currency": g.Currency},
-		"metadata":         g.Metadata,
+// orEmpty keeps a nil slice from going over the wire as null, which the
+// platform's models reject where they expect a list.
+func orEmpty[T any](s []T) []T {
+	if s == nil {
+		return []T{}
 	}
+	return s
 }

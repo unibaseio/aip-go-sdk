@@ -5,9 +5,9 @@
 //     interactive browser flow. Sent as a Bearer token; the platform resolves
 //     the wallet from it.
 //   - Wallet private key (UNIBASE_WALLET_PRIVATE_KEY): the SDK derives the
-//     wallet address and signs the registration message locally (EIP-191);
-//     the platform recovers the wallet from the signature. The key never
-//     leaves the machine.
+//     wallet address and signs a one-time registration message issued by the
+//     platform locally (EIP-191); the platform recovers the wallet from the
+//     signature. The key never leaves the machine.
 //
 // Resolution order: env var -> cached config file -> interactive flow (which
 // lets the user pick either method).
@@ -45,8 +45,9 @@ func payURL() string {
 	return "https://api.pay.unibase.com"
 }
 
-func readConfig() map[string]string {
-	cfg := map[string]string{}
+// readRawConfig keeps every entry: the Python SDK shares this file.
+func readRawConfig() map[string]any {
+	cfg := map[string]any{}
 	data, err := os.ReadFile(ConfigFile())
 	if err != nil {
 		return cfg
@@ -55,17 +56,35 @@ func readConfig() map[string]string {
 	return cfg
 }
 
+func readConfig() map[string]string {
+	cfg := map[string]string{}
+	for k, v := range readRawConfig() {
+		if s, ok := v.(string); ok {
+			cfg[k] = s
+		}
+	}
+	return cfg
+}
+
 // writeConfig merges updates into the config file (0600 perms).
 func writeConfig(updates map[string]string) error {
+	raw := map[string]any{}
+	for k, v := range updates {
+		if v != "" {
+			raw[k] = v
+		}
+	}
+	return writeRawConfig(raw)
+}
+
+func writeRawConfig(updates map[string]any) error {
 	path := ConfigFile()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	cfg := readConfig()
+	cfg := readRawConfig()
 	for k, v := range updates {
-		if v != "" {
-			cfg[k] = v
-		}
+		cfg[k] = v
 	}
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	return os.WriteFile(path, b, 0o600)
@@ -109,6 +128,29 @@ func SavePrivateKey(key string) error {
 	}
 	fmt.Printf("  saved wallet key to %s (never sent to the platform)\n", ConfigFile())
 	return nil
+}
+
+func gatewayTokenKey(gatewayURL, handle string) string {
+	return strings.TrimRight(gatewayURL, "/") + "|" + handle
+}
+
+// LoadGatewayToken returns the queue token the gateway issued for handle, if
+// this machine registered it.
+func LoadGatewayToken(gatewayURL, handle string) string {
+	tokens, _ := readRawConfig()["GATEWAY_TOKENS"].(map[string]any)
+	token, _ := tokens[gatewayTokenKey(gatewayURL, handle)].(string)
+	return token
+}
+
+// SaveGatewayToken keeps the queue token: re-registering handle after a restart
+// needs it.
+func SaveGatewayToken(gatewayURL, handle, token string) error {
+	tokens, _ := readRawConfig()["GATEWAY_TOKENS"].(map[string]any)
+	if tokens == nil {
+		tokens = map[string]any{}
+	}
+	tokens[gatewayTokenKey(gatewayURL, handle)] = token
+	return writeRawConfig(map[string]any{"GATEWAY_TOKENS": tokens})
 }
 
 // ExtractWallet decodes the JWT payload and returns its `sub` claim.

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/unibaseio/aip-go-sdk/auth"
 	"github.com/unibaseio/aip-go-sdk/internal/log"
 )
 
@@ -41,6 +42,10 @@ type ExternalAgentClient struct {
 	Capabilities      []string
 	Metadata          map[string]any
 	Executor          TaskExecutor
+	// GatewayToken proves to the gateway that this process is the agent. It is
+	// issued on the first registration of a handle, needed for every later one,
+	// and kept in the SDK's config file.
+	GatewayToken string
 
 	http *http.Client
 
@@ -55,14 +60,22 @@ type ExternalAgentClient struct {
 
 // NewExternalAgentClient creates an external agent client.
 func NewExternalAgentClient(agentName, gatewayURL string, executor TaskExecutor) *ExternalAgentClient {
+	gatewayURL = strings.TrimRight(gatewayURL, "/")
 	return &ExternalAgentClient{
 		AgentName:         agentName,
-		GatewayURL:        strings.TrimRight(gatewayURL, "/"),
+		GatewayURL:        gatewayURL,
+		GatewayToken:      auth.LoadGatewayToken(gatewayURL, agentName),
 		PollInterval:      5 * time.Second,
 		HeartbeatInterval: 30 * time.Second,
 		Metadata:          map[string]any{},
 		Executor:          executor,
 		http:              &http.Client{},
+	}
+}
+
+func (c *ExternalAgentClient) authorize(req *http.Request) {
+	if c.GatewayToken != "" {
+		req.Header.Set("X-Agent-Token", c.GatewayToken)
 	}
 }
 
@@ -75,6 +88,7 @@ func (c *ExternalAgentClient) post(ctx context.Context, path string, body any, t
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.authorize(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -97,55 +111,40 @@ type httpStatusError struct {
 
 func (e *httpStatusError) Error() string { return "HTTP " + strconv.Itoa(e.status) + ": " + e.body }
 
-// Register registers the agent with the gateway, preferring the
-// register-external endpoint and falling back to the standard register flow.
+// Register registers the agent with the gateway and keeps the token it issues.
 func (c *ExternalAgentClient) Register(ctx context.Context) error {
 	meta := map[string]any{"sdk_version": "1.0.0"}
 	for k, v := range c.Metadata {
 		meta[k] = v
 	}
-	var data struct {
-		AgentID   string `json:"agent_id"`
-		AgentName string `json:"agent_name"`
+	capabilities := c.Capabilities
+	if capabilities == nil {
+		capabilities = []string{}
 	}
-	err := c.post(ctx, "/gateway/agents/register-external", map[string]any{
+	body := map[string]any{
 		"handle":       c.AgentName,
-		"agent_id":     c.agentID,
-		"capabilities": c.Capabilities,
+		"capabilities": capabilities,
 		"metadata":     meta,
-	}, 15*time.Second, &data)
-	if err == nil {
-		c.agentID = data.AgentID
-		extLogger.Infof("Agent '%s' registered successfully (ID: %s)", c.AgentName, c.agentID)
-		return nil
 	}
-	extLogger.Warnf("register-external failed, falling back to standard register: %v", err)
-
-	fallbackMeta := map[string]any{"mode": "external", "capabilities": c.Capabilities, "sdk_version": "1.0.0"}
-	for k, v := range c.Metadata {
-		fallbackMeta[k] = v
+	if c.agentID != "" {
+		body["agent_id"] = c.agentID
 	}
-	if err := c.post(ctx, "/gateway/register", map[string]any{
-		"agent_name":  c.AgentName,
-		"backend_url": "external",
-		"metadata":    fallbackMeta,
-		"force":       true,
-	}, 10*time.Second, &data); err != nil {
+	var data struct {
+		AgentID      string `json:"agent_id"`
+		GatewayToken string `json:"gateway_token"`
+	}
+	if err := c.post(ctx, "/gateway/agents/register-external", body, 15*time.Second, &data); err != nil {
 		extLogger.Errorf("Registration failed: %v", err)
 		return err
 	}
-	c.agentID = data.AgentName
-	if c.agentID == "" {
-		c.agentID = c.AgentName
+	c.agentID = data.AgentID
+	if data.GatewayToken != "" {
+		c.GatewayToken = data.GatewayToken
+		if err := auth.SaveGatewayToken(c.GatewayURL, c.AgentName, c.GatewayToken); err != nil {
+			extLogger.Warnf("Could not save the gateway token; re-registering after a restart will need it: %v", err)
+		}
 	}
-	extLogger.Infof("Agent '%s' registered via fallback (ID: %s)", c.AgentName, c.agentID)
-
-	_ = c.post(ctx, "/gateway/agents/heartbeat", map[string]any{
-		"handle":   c.AgentName,
-		"agent_id": c.agentID,
-		"status":   "idle",
-		"metadata": map[string]any{"capabilities": c.Capabilities, "sdk_version": "1.0.0"},
-	}, 10*time.Second, nil)
+	extLogger.Infof("Agent '%s' registered (ID: %s)", c.AgentName, c.agentID)
 	return nil
 }
 
@@ -158,15 +157,17 @@ func (c *ExternalAgentClient) PollTask(ctx context.Context, timeout time.Duratio
 	if err != nil {
 		return nil
 	}
+	c.authorize(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil
 	}
 	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		extLogger.Errorf("Poll error: HTTP %d: %s", resp.StatusCode, data)
 		return nil
 	}
-	data, _ := io.ReadAll(resp.Body)
 	var task map[string]any
 	if json.Unmarshal(data, &task) != nil {
 		return nil

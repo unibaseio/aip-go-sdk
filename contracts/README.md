@@ -1,8 +1,8 @@
 # Cross-language wire contract
 
-The JSON files in [`fixtures/`](fixtures) are the **single source of truth** for
-the wire format shared between the Go SDK (`aip-go-sdk`) and the Python SDK
-(`unibase-aip-sdk`). Both SDKs must serialize to — and deserialize from — these
+The JSON files in [`fixtures/`](fixtures) are copies of the fixtures in
+`aip-spec`, the **single source of truth** for the wire format shared between
+the Go SDK (`aip-go-sdk`) and the Python SDK (`unibase-aip-sdk`). Both SDKs must serialize to — and deserialize from — these
 exact shapes, or cross-language calls (registration, A2A messages, gateway jobs)
 will silently break.
 
@@ -27,13 +27,14 @@ results (and the originating chain) to the gateway identically.
   asserts each serializes to JSON semantically equal to its fixture
   (`go test ./contracts/`). Regenerate after an intentional change with
   `UPDATE_FIXTURES=1 go test ./contracts/`.
-- **Python (recommended):** ship a mirror test that loads each fixture, validates
-  it into the corresponding Pydantic model, and round-trips it back to the same
-  JSON. Keep the fixture files identical in both repos (copy, submodule, or a
-  shared `contracts` package).
+- **Python:** `contracts/test_contracts.py` does the same from the Python side.
+- **Copies:** set `AIP_SPEC_DIR` to an `aip-spec` checkout when running either
+  suite and it also fails if a copied fixture is out of date.
 
 ## Invariants worth calling out
 
+- Leaving a field out, `null`, `false` and empty mean the same thing. Lists are
+  written as `[]`, not `null`; `endpoint_url: null` means the agent polls.
 - A2A messages use **camelCase** (`messageId`, `contextId`, `taskId`) and a
   `kind` discriminator on the message and each part (`text`/`data`/`file`);
   `role` is `"user"`/`"agent"` and task state is `"completed"` etc. (the A2A

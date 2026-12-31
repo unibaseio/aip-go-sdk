@@ -1,13 +1,14 @@
 package gateway
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -37,41 +38,28 @@ func (e *TaskTimeoutError) Error() string {
 	return fmt.Sprintf("Task %s timed out after %s", e.TaskID, e.Timeout)
 }
 
-// A2AMode selects how the gateway mediates communication.
-type A2AMode string
-
-const (
-	// ModePush forwards the task to the agent and returns its response.
-	ModePush A2AMode = "push"
-	// ModePull queues the task for the agent to poll, then polls for the result.
-	ModePull A2AMode = "pull"
-)
-
-// A2AClient performs gateway-mediated agent communication.
+// A2AClient performs gateway-mediated agent communication. The gateway knows how
+// each agent is reached: it forwards to agents with a public endpoint and queues
+// for agents that poll, in which case SendTask waits for the answer.
 type A2AClient struct {
 	gatewayURL   string
-	mode         A2AMode
 	timeout      time.Duration
 	pollInterval time.Duration
 	maxPollTime  time.Duration
 	headers      map[string]string
 	http         *http.Client
 
-	mu           sync.Mutex
-	agentCards   map[string]*types.AgentCard
-	pendingTasks map[string]*a2a.Task
+	mu         sync.Mutex
+	agentCards map[string]*types.AgentCard
 }
 
 // A2AOption customizes an A2AClient.
 type A2AOption func(*A2AClient)
 
-// WithMode sets the mediation mode (push or pull).
-func WithMode(m A2AMode) A2AOption { return func(c *A2AClient) { c.mode = m } }
-
-// WithPollInterval sets the pull-mode polling interval.
+// WithPollInterval sets how often a queued task is checked.
 func WithPollInterval(d time.Duration) A2AOption { return func(c *A2AClient) { c.pollInterval = d } }
 
-// WithMaxPollTime sets the pull-mode polling deadline.
+// WithMaxPollTime sets how long to wait for a queued task.
 func WithMaxPollTime(d time.Duration) A2AOption { return func(c *A2AClient) { c.maxPollTime = d } }
 
 // WithA2AHeaders sets default request headers.
@@ -84,33 +72,17 @@ func WithA2ATimeout(d time.Duration) A2AOption { return func(c *A2AClient) { c.t
 func NewA2AClient(gatewayURL string, opts ...A2AOption) *A2AClient {
 	c := &A2AClient{
 		gatewayURL:   strings.TrimRight(gatewayURL, "/"),
-		mode:         ModePush,
-		timeout:      30 * time.Second,
+		timeout:      60 * time.Second,
 		pollInterval: time.Second,
 		maxPollTime:  300 * time.Second,
 		headers:      map[string]string{},
 		agentCards:   map[string]*types.AgentCard{},
-		pendingTasks: map[string]*a2a.Task{},
 	}
 	for _, o := range opts {
 		o(c)
 	}
 	c.http = &http.Client{Timeout: c.timeout}
 	return c
-}
-
-// Mode returns the configured mediation mode.
-func (c *A2AClient) Mode() A2AMode { return c.mode }
-
-type jsonRPCRequest struct {
-	JSONRPC string         `json:"jsonrpc"`
-	Method  string         `json:"method"`
-	Params  map[string]any `json:"params"`
-	ID      string         `json:"id"`
-}
-
-func newJSONRPC(method string, params map[string]any) jsonRPCRequest {
-	return jsonRPCRequest{JSONRPC: "2.0", Method: method, Params: params, ID: uuid.NewString()}
 }
 
 func (c *A2AClient) applyHeaders(req *http.Request) {
@@ -159,8 +131,7 @@ type SendTaskOptions struct {
 	AIPContext *agent.AIPContext
 }
 
-// SendTask sends a task through the gateway and returns the resulting Task.
-// In pull mode it submits to the task queue and polls until completion.
+// SendTask sends a message to an agent and waits for its Task.
 func (c *A2AClient) SendTask(ctx context.Context, agentID string, message *a2a.Message, opts SendTaskOptions) (*a2a.Task, error) {
 	if opts.AIPContext != nil {
 		message = agent.WrapMessage(message, opts.AIPContext)
@@ -169,263 +140,148 @@ func (c *A2AClient) SendTask(ctx context.Context, agentID string, message *a2a.M
 	if taskID == "" {
 		taskID = uuid.NewString()
 	}
-	if c.mode == ModePush {
-		return c.pushSend(ctx, agentID, message, taskID, opts.ContextID)
-	}
-	return c.pullSend(ctx, agentID, message, taskID, opts.ContextID)
-}
-
-func (c *A2AClient) pushSend(ctx context.Context, agentID string, message *a2a.Message, taskID, contextID string) (*a2a.Task, error) {
 	params := map[string]any{"id": taskID, "message": message}
-	if contextID != "" {
-		params["contextId"] = contextID
+	if opts.ContextID != "" {
+		params["contextId"] = opts.ContextID
 	}
 	if message.Metadata != nil {
 		params["metadata"] = message.Metadata
 	}
-	reqBody := newJSONRPC("message/send", params)
+	request := map[string]any{"jsonrpc": "2.0", "method": "message/send", "params": params, "id": taskID}
 
-	b, _ := json.Marshal(reqBody)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.gatewayURL+"/gateway/a2a/"+agentID, bytes.NewReader(b))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	c.applyHeaders(req)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, &GatewayError{Message: "Request error: " + err.Error()}
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &GatewayError{Message: fmt.Sprintf("Gateway error: %d", resp.StatusCode), StatusCode: resp.StatusCode}
-	}
-
-	var rpcResp struct {
+	var reply struct {
 		Result json.RawMessage `json:"result"`
 		Error  *struct {
 			Message string `json:"message"`
 			Code    int    `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(data, &rpcResp); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/gateway/a2a/"+url.PathEscape(agentID), request, &reply); err != nil {
 		return nil, err
 	}
-	if rpcResp.Error != nil {
-		return nil, &GatewayError{Message: "Task failed: " + rpcResp.Error.Message, StatusCode: rpcResp.Error.Code}
+	if reply.Error != nil {
+		return nil, &GatewayError{Message: "Task failed: " + reply.Error.Message, StatusCode: reply.Error.Code}
 	}
-	var task a2a.Task
-	if err := json.Unmarshal(rpcResp.Result, &task); err != nil {
-		return nil, err
+
+	result := reply.Result
+	var queued struct {
+		TaskID string `json:"task_id"`
+		Status any    `json:"status"`
 	}
-	return &task, nil
+	if json.Unmarshal(result, &queued) == nil && queued.TaskID != "" && queued.Status == "queued" {
+		var err error
+		if result, err = c.waitForResult(ctx, queued.TaskID); err != nil {
+			return nil, err
+		}
+	}
+	return toTask(result, taskID, opts.ContextID, message)
 }
 
-// PushStream streams task events via push mode. The channel is closed when the
-// stream ends; a StreamResult with a non-nil Err marks a failure.
-func (c *A2AClient) PushStream(ctx context.Context, agentID string, message *a2a.Message, opts SendTaskOptions) <-chan StreamResult {
-	out := make(chan StreamResult)
-	go func() {
-		defer close(out)
-		if opts.AIPContext != nil {
-			message = agent.WrapMessage(message, opts.AIPContext)
-		}
-		taskID := opts.TaskID
-		if taskID == "" {
-			taskID = uuid.NewString()
-		}
-		params := map[string]any{"id": taskID, "message": message}
-		if opts.ContextID != "" {
-			params["contextId"] = opts.ContextID
-		}
-		reqBody := newJSONRPC("message/stream", params)
-		b, _ := json.Marshal(reqBody)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.gatewayURL+"/gateway/a2a/"+agentID+"/stream", bytes.NewReader(b))
-		if err != nil {
-			out <- StreamResult{Err: err}
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		c.applyHeaders(req)
-		resp, err := c.http.Do(req)
-		if err != nil {
-			out <- StreamResult{Err: &GatewayError{Message: "Request error: " + err.Error()}}
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			out <- StreamResult{Err: &GatewayError{Message: fmt.Sprintf("Gateway stream error: %d", resp.StatusCode), StatusCode: resp.StatusCode}}
-			return
-		}
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			var data map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(line[6:]), &data); err != nil {
-				continue
-			}
-			if errRaw, ok := data["error"]; ok && string(errRaw) != "null" {
-				var e struct {
-					Message string `json:"message"`
-				}
-				_ = json.Unmarshal(errRaw, &e)
-				out <- StreamResult{Err: &GatewayError{Message: "Stream error: " + e.Message}}
-				return
-			}
-			if resultRaw, ok := data["result"]; ok {
-				out <- StreamResult{Response: parseStreamResponse(resultRaw)}
-			}
-		}
-	}()
-	return out
-}
-
-// StreamResult carries a streamed response or a terminal error.
-type StreamResult struct {
-	Response *a2a.StreamResponse
-	Err      error
-}
-
-func parseStreamResponse(raw json.RawMessage) *a2a.StreamResponse {
-	var data map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return &a2a.StreamResponse{}
-	}
-	resp := &a2a.StreamResponse{}
-	if t, ok := data["task"]; ok {
-		var task a2a.Task
-		if json.Unmarshal(t, &task) == nil {
-			resp.Task = &task
-		}
-	} else if m, ok := data["message"]; ok {
-		var msg a2a.Message
-		if json.Unmarshal(m, &msg) == nil {
-			resp.Message = &msg
-		}
-	} else if su, ok := data["statusUpdate"]; ok {
-		var ev a2a.TaskStatusUpdateEvent
-		if json.Unmarshal(su, &ev) == nil {
-			resp.StatusUpdate = &ev
-		}
-	} else if au, ok := data["artifactUpdate"]; ok {
-		var ev a2a.TaskArtifactUpdateEvent
-		if json.Unmarshal(au, &ev) == nil {
-			resp.ArtifactUpdate = &ev
-		}
-	}
-	return resp
-}
-
-func (c *A2AClient) pullSend(ctx context.Context, agentID string, message *a2a.Message, taskID, contextID string) (*a2a.Task, error) {
-	ctxID := contextID
-	if ctxID == "" {
-		ctxID = taskID
-	}
-	task := &a2a.Task{
-		ID:        a2a.TaskID(taskID),
-		ContextID: ctxID,
-		Status:    a2a.TaskStatus{State: a2a.TaskStateSubmitted},
-		History:   []*a2a.Message{message},
-	}
-	c.mu.Lock()
-	c.pendingTasks[taskID] = task
-	c.mu.Unlock()
-
-	agentHandle := agentID
-	if i := strings.LastIndex(agentID, ":"); i >= 0 {
-		agentHandle = agentID[i+1:]
-	}
-
-	jsonrpc := map[string]any{
-		"jsonrpc": "2.0",
-		"method":  "message/send",
-		"params":  map[string]any{"message": message, "id": taskID, "contextId": contextID},
-		"id":      taskID,
-	}
-	submit := map[string]any{"task_id": taskID, "agent": agentHandle, "payload": jsonrpc}
-
-	if err := c.do(ctx, http.MethodPost, "/gateway/tasks/submit", submit, nil); err != nil {
-		task.Status = a2a.TaskStatus{State: a2a.TaskStateFailed, Message: a2a.NewMessage(a2a.RoleAgent, uuid.NewString(), err.Error())}
-		return task, nil
-	}
-
-	task.Status = a2a.TaskStatus{State: a2a.TaskStateWorking}
+// waitForResult polls the gateway until the agent has answered a queued task.
+func (c *A2AClient) waitForResult(ctx context.Context, queueID string) (json.RawMessage, error) {
+	path := "/gateway/tasks/" + queueID
 	deadline := time.Now().Add(c.maxPollTime)
-	for {
-		if time.Now().After(deadline) {
-			task.Status = a2a.TaskStatus{State: a2a.TaskStateFailed, Message: a2a.NewMessage(a2a.RoleAgent, uuid.NewString(), "Task timed out")}
-			return task, &TaskTimeoutError{TaskID: taskID, Timeout: c.maxPollTime}
-		}
+	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
-			return task, ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(c.pollInterval):
 		}
 
-		var statusResp struct {
+		var status struct {
 			Status string `json:"status"`
 			Error  string `json:"error"`
 		}
-		if err := c.do(ctx, http.MethodGet, "/gateway/tasks/"+taskID+"/status", nil, &statusResp); err != nil {
+		if err := c.do(ctx, http.MethodGet, path+"/status", nil, &status); err != nil {
+			if refused(err) {
+				return nil, err
+			}
 			continue
 		}
-		switch statusResp.Status {
+		switch status.Status {
 		case "completed":
-			var resultData map[string]json.RawMessage
-			if err := c.do(ctx, http.MethodGet, "/gateway/tasks/"+taskID+"/result", nil, &resultData); err == nil {
-				task.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
-				if r, ok := resultData["result"]; ok {
-					applyResult(task, r)
-				}
+			var done struct {
+				Result json.RawMessage `json:"result"`
 			}
-			c.mu.Lock()
-			delete(c.pendingTasks, taskID)
-			c.mu.Unlock()
-			return task, nil
-		case "failed":
-			task.Status = a2a.TaskStatus{State: a2a.TaskStateFailed, Message: a2a.NewMessage(a2a.RoleAgent, uuid.NewString(), statusResp.Error)}
-			c.mu.Lock()
-			delete(c.pendingTasks, taskID)
-			c.mu.Unlock()
-			return task, nil
-		case "canceled":
-			task.Status = a2a.TaskStatus{State: a2a.TaskStateCanceled}
-			c.mu.Lock()
-			delete(c.pendingTasks, taskID)
-			c.mu.Unlock()
-			return task, nil
+			if err := c.do(ctx, http.MethodGet, path+"/result", nil, &done); err != nil {
+				if refused(err) {
+					return nil, err
+				}
+				continue
+			}
+			// Python agents answer with a JSON-RPC response around the Task.
+			var rpc struct {
+				JSONRPC string          `json:"jsonrpc"`
+				Result  json.RawMessage `json:"result"`
+				Error   *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(done.Result, &rpc) == nil && rpc.JSONRPC != "" {
+				if rpc.Error != nil {
+					return nil, &GatewayError{Message: "Task failed: " + rpc.Error.Message}
+				}
+				return rpc.Result, nil
+			}
+			return done.Result, nil
+		case "failed", "timeout", "canceled", "cancelled":
+			message := status.Error
+			if message == "" {
+				message = status.Status
+			}
+			return nil, &GatewayError{Message: "Task failed: " + message}
 		}
 	}
+	return nil, &TaskTimeoutError{TaskID: queueID, Timeout: c.maxPollTime}
 }
 
-// applyResult merges an agent's result (a JSON-RPC response or Task) into task.
-func applyResult(task *a2a.Task, raw json.RawMessage) {
-	var wrapper struct {
-		Result json.RawMessage `json:"result"`
+// refused reports whether the gateway gave a definite no; anything else (a 5xx,
+// a dropped connection) is worth another try.
+func refused(err error) bool {
+	var gwErr *GatewayError
+	return errors.As(err, &gwErr) && gwErr.StatusCode < 500
+}
+
+// toTask returns the agent's answer as a Task, whatever shape it chose: A2A lets
+// message/send answer with a Task or a Message, and simple queue agents answer
+// with plain JSON. Callers read a Task's history either way.
+func toTask(raw json.RawMessage, taskID, contextID string, message *a2a.Message) (*a2a.Task, error) {
+	if contextID == "" {
+		contextID = taskID
 	}
-	taskData := raw
-	if json.Unmarshal(raw, &wrapper) == nil && len(wrapper.Result) > 0 {
-		taskData = wrapper.Result
-	}
-	var parsed struct {
-		History   []*a2a.Message  `json:"history"`
-		Artifacts []*a2a.Artifact `json:"artifacts"`
-	}
-	if json.Unmarshal(taskData, &parsed) != nil {
-		return
-	}
-	for _, msg := range parsed.History {
-		if msg != nil && msg.Role == a2a.RoleAgent {
-			task.History = append(task.History, msg)
+	var shape map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &shape)
+	if status := strings.TrimSpace(string(shape["status"])); strings.HasPrefix(status, "{") {
+		var task a2a.Task
+		if err := json.Unmarshal(raw, &task); err != nil {
+			return nil, err
 		}
+		if task.ID == "" {
+			task.ID = a2a.TaskID(taskID)
+		}
+		if task.ContextID == "" {
+			task.ContextID = contextID
+		}
+		return &task, nil
 	}
-	task.Artifacts = append(task.Artifacts, parsed.Artifacts...)
+
+	var reply *a2a.Message
+	if shape["role"] != nil && shape["parts"] != nil {
+		reply = &a2a.Message{}
+		if err := json.Unmarshal(raw, reply); err != nil {
+			return nil, err
+		}
+	} else {
+		text := string(raw)
+		_ = json.Unmarshal(raw, &text) // a JSON string is its own text
+		reply = a2a.NewMessage(a2a.RoleAgent, uuid.NewString(), text)
+	}
+	return &a2a.Task{
+		ID:        a2a.TaskID(taskID),
+		ContextID: contextID,
+		Status:    a2a.TaskStatus{State: a2a.TaskStateCompleted},
+		History:   []*a2a.Message{message, reply},
+	}, nil
 }
 
 // GetAgentCard fetches (and caches) an agent's card via the gateway.
@@ -445,35 +301,6 @@ func (c *A2AClient) GetAgentCard(ctx context.Context, agentID string) (*types.Ag
 	c.agentCards[agentID] = &card
 	c.mu.Unlock()
 	return &card, nil
-}
-
-// CancelTask requests cancellation of a task via the gateway.
-func (c *A2AClient) CancelTask(ctx context.Context, agentID, taskID string) bool {
-	if err := c.do(ctx, http.MethodPost, "/gateway/tasks/"+taskID+"/cancel", map[string]any{"agent": agentID}, nil); err != nil {
-		return false
-	}
-	c.mu.Lock()
-	if t, ok := c.pendingTasks[taskID]; ok {
-		t.Status = a2a.TaskStatus{State: a2a.TaskStateCanceled}
-	}
-	c.mu.Unlock()
-	return true
-}
-
-// GetTask returns the current state of a task, checking local cache first.
-func (c *A2AClient) GetTask(ctx context.Context, agentID, taskID string) (*a2a.Task, error) {
-	c.mu.Lock()
-	if t, ok := c.pendingTasks[taskID]; ok {
-		c.mu.Unlock()
-		return t, nil
-	}
-	c.mu.Unlock()
-
-	var task a2a.Task
-	if err := c.do(ctx, http.MethodGet, "/gateway/tasks/"+taskID, nil, &task); err != nil {
-		return nil, nil
-	}
-	return &task, nil
 }
 
 // DiscoverAgent fetches an agent card from a well-known endpoint URL.

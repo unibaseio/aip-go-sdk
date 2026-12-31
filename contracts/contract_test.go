@@ -1,13 +1,15 @@
 // Package contracts holds the cross-language wire contract for the Unibase AIP
-// SDK. The golden JSON files under fixtures/ are the single source of truth that
-// BOTH the Go and Python SDKs must serialize to / deserialize from identically.
+// SDK. The golden JSON files under fixtures/ are copies of aip-spec's fixtures/,
+// which every SDK carries and must serialize to / deserialize from identically.
 //
 // This Go test asserts that the canonical Go values serialize to JSON that is
-// semantically equal to each fixture. The Python SDK should ship a mirror test
-// over the same fixture files. When the contract changes intentionally,
-// regenerate the fixtures with:
+// semantically equal to each fixture; the Python SDK mirrors it. When the
+// contract changes intentionally, regenerate the fixtures with
 //
 //	UPDATE_FIXTURES=1 go test ./contracts/
+//
+// and copy them to aip-spec and the other SDKs. AIP_SPEC_DIR=<aip-spec checkout>
+// checks that the copies are current.
 package contracts
 
 import (
@@ -168,4 +170,17 @@ func writeFixture(t *testing.T, path string, v any) {
 		t.Fatalf("write fixture: %v", err)
 	}
 	t.Logf("wrote %s", path)
+}
+
+func TestFixturesMatchSpec(t *testing.T) {
+	spec := os.Getenv("AIP_SPEC_DIR")
+	if spec == "" {
+		t.Skip("AIP_SPEC_DIR not set")
+	}
+	paths, _ := filepath.Glob("fixtures/*.json")
+	for _, path := range paths {
+		if !reflect.DeepEqual(readFixture(t, path), readFixture(t, filepath.Join(spec, path))) {
+			t.Errorf("%s differs from aip-spec", path)
+		}
+	}
 }

@@ -6,11 +6,16 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/unibaseio/aip-go-sdk/a2a"
+	"github.com/unibaseio/aip-go-sdk/messaging"
 )
 
-// AIPContextKey is the metadata key under which AIP context is embedded in A2A
-// messages.
-const AIPContextKey = "aip_context"
+// AIPContextKey is the metadata key under which AIP metadata travels in A2A
+// messages (see aip-spec).
+const AIPContextKey = messaging.AIPMetadataKey
+
+// legacyContextKey is where older SDKs put the caller context. It is still
+// read, never written.
+const legacyContextKey = "aip_context"
 
 // PaymentContextData is serializable payment context for embedding in A2A messages.
 type PaymentContextData struct {
@@ -31,31 +36,82 @@ type AIPContext struct {
 	Metadata       map[string]any      `json:"metadata,omitempty"`
 }
 
-// ToMap serializes the context into a map for embedding in A2A metadata.
-func (c *AIPContext) ToMap() map[string]any {
-	out := map[string]any{
-		"run_id":       c.RunID,
-		"caller_agent": c.CallerAgent,
-		"caller_chain": c.CallerChain,
+// toWire renders the context as `_aip` metadata on top of what the message
+// already carries. What the schema has no field for goes under custom.
+func (c *AIPContext) toWire(existing map[string]any) map[string]any {
+	out := map[string]any{"payment_authorized": true}
+	for k, v := range existing {
+		out[k] = v
+	}
+	custom := map[string]any{}
+	if have, ok := out["custom"].(map[string]any); ok {
+		for k, v := range have {
+			custom[k] = v
+		}
+	}
+	for k, v := range c.Metadata {
+		custom[k] = v
 	}
 	if c.PaymentContext != nil {
-		out["payment_context"] = map[string]any{
+		custom["payment_context"] = map[string]any{
 			"run_id": c.PaymentContext.RunID,
 			"caller": c.PaymentContext.Caller,
 			"actor":  c.PaymentContext.Actor,
-			"chain":  c.PaymentContext.Chain,
+			"chain":  anySlice(c.PaymentContext.Chain),
 		}
 	}
+	if c.EventBusID != "" {
+		custom["event_bus_id"] = c.EventBusID
+	}
+	out["run_id"] = c.RunID
+	out["caller_id"] = c.CallerAgent
+	out["caller_chain"] = anySlice(c.CallerChain)
 	if c.MemoryScope != "" {
 		out["memory_scope"] = c.MemoryScope
 	}
-	if c.EventBusID != "" {
-		out["event_bus_id"] = c.EventBusID
-	}
-	if len(c.Metadata) > 0 {
-		out["metadata"] = c.Metadata
+	if len(custom) > 0 {
+		out["custom"] = custom
 	}
 	return out
+}
+
+// anySlice matches what decoding JSON yields, so a context reads back the same
+// whether or not the message has been over the wire.
+func anySlice(in []string) []any {
+	out := make([]any, len(in))
+	for i, s := range in {
+		out[i] = s
+	}
+	return out
+}
+
+// contextFromMetadata reads the context from `_aip`, or from the old key.
+func contextFromMetadata(metadata map[string]any) *AIPContext {
+	wire, ok := metadata[AIPContextKey].(map[string]any)
+	if !ok {
+		legacy, _ := metadata[legacyContextKey].(map[string]any)
+		return AIPContextFromMap(legacy)
+	}
+	flat := map[string]any{
+		"run_id":       wire["run_id"],
+		"caller_agent": wire["caller_id"],
+		"caller_chain": wire["caller_chain"],
+		"memory_scope": wire["memory_scope"],
+	}
+	if custom, ok := wire["custom"].(map[string]any); ok {
+		rest := map[string]any{}
+		for k, v := range custom {
+			if k == "payment_context" || k == "event_bus_id" {
+				flat[k] = v
+			} else {
+				rest[k] = v
+			}
+		}
+		if len(rest) > 0 {
+			flat["metadata"] = rest
+		}
+	}
+	return AIPContextFromMap(flat)
 }
 
 // SpawnChild creates a child context for delegating to another agent.
@@ -128,65 +184,47 @@ func AIPContextFromMap(data map[string]any) *AIPContext {
 	return ctx
 }
 
-// WrapMessage embeds AIP context into an A2A message's metadata.
+// WrapMessage embeds AIP context into a copy of an A2A message.
 func WrapMessage(message *a2a.Message, ctx *AIPContext) *a2a.Message {
-	newMeta := map[string]any{}
-	for k, v := range message.Metadata {
-		newMeta[k] = v
-	}
-	newMeta[AIPContextKey] = ctx.ToMap()
-	id := message.ID
-	if id == "" {
-		id = uuid.NewString()
-	}
-	return &a2a.Message{
-		ID:       id,
-		Role:     message.Role,
-		Parts:    message.Parts,
-		Metadata: newMeta,
-	}
+	existing, _ := message.Metadata[AIPContextKey].(map[string]any)
+	metadata := otherMetadata(message.Metadata)
+	metadata[AIPContextKey] = ctx.toWire(existing)
+	return withMetadata(message, metadata)
 }
 
-// UnwrapMessage extracts AIP context from a message, returning a copy with the
-// context removed and the extracted context (nil if absent).
+// UnwrapMessage returns a copy of the message without its AIP metadata, and the
+// context it carried (nil if absent).
 func UnwrapMessage(message *a2a.Message) (*a2a.Message, *AIPContext) {
 	if message.Metadata == nil {
 		return message, nil
 	}
-	meta := map[string]any{}
-	for k, v := range message.Metadata {
-		if k == AIPContextKey {
-			continue
-		}
-		meta[k] = v
+	metadata := otherMetadata(message.Metadata)
+	if len(metadata) == 0 {
+		metadata = nil
 	}
-	var ctx *AIPContext
-	if raw, ok := message.Metadata[AIPContextKey].(map[string]any); ok {
-		ctx = AIPContextFromMap(raw)
-	}
-	id := message.ID
-	if id == "" {
-		id = uuid.NewString()
-	}
-	var metaOut map[string]any
-	if len(meta) > 0 {
-		metaOut = meta
-	}
-	return &a2a.Message{
-		ID:       id,
-		Role:     message.Role,
-		Parts:    message.Parts,
-		Metadata: metaOut,
-	}, ctx
+	return withMetadata(message, metadata), contextFromMetadata(message.Metadata)
 }
 
 // ExtractAIPContext extracts AIP context from a message without modifying it.
 func ExtractAIPContext(message *a2a.Message) *AIPContext {
-	if message.Metadata == nil {
-		return nil
+	return contextFromMetadata(message.Metadata)
+}
+
+func otherMetadata(metadata map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range metadata {
+		if k != AIPContextKey && k != legacyContextKey {
+			out[k] = v
+		}
 	}
-	if raw, ok := message.Metadata[AIPContextKey].(map[string]any); ok {
-		return AIPContextFromMap(raw)
+	return out
+}
+
+func withMetadata(message *a2a.Message, metadata map[string]any) *a2a.Message {
+	copied := *message
+	if copied.ID == "" {
+		copied.ID = uuid.NewString()
 	}
-	return nil
+	copied.Metadata = metadata
+	return &copied
 }

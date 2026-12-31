@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/unibaseio/aip-go-sdk/aiperr"
+	"github.com/unibaseio/aip-go-sdk/auth"
 	"github.com/unibaseio/aip-go-sdk/types"
 )
 
@@ -56,6 +57,21 @@ func WithStreamTimeout(d time.Duration) Option { return func(c *Config) { c.Stre
 
 // WithHeaders sets default headers sent with every request.
 func WithHeaders(h map[string]string) Option { return func(c *Config) { c.Headers = h } }
+
+// WithToken authenticates every request with your Unibase proxy-auth JWT (see
+// the auth package). Calling agents and reading your runs needs it; the
+// platform takes your identity from it.
+func WithToken(token string) Option {
+	return func(c *Config) {
+		if token != "" {
+			headers := map[string]string{"Authorization": "Bearer " + token}
+			for k, v := range c.Headers {
+				headers[k] = v
+			}
+			c.Headers = headers
+		}
+	}
+}
 
 // New creates a Client. An empty baseURL falls back to DefaultBaseURL.
 func New(baseURL string, opts ...Option) *Client {
@@ -230,30 +246,44 @@ func (c *Client) RegisterAgent(ctx context.Context, cfg types.AgentConfig, userI
 	return out, nil
 }
 
-// UnregisterAgent unregisters an agent owned by a user.
-func (c *Client) UnregisterAgent(ctx context.Context, userID, agentID string) (map[string]any, error) {
-	var out map[string]any
-	if err := c.do(ctx, http.MethodDelete, "/users/"+userID+"/agents/"+agentID, nil, nil, nil, &out); err != nil {
+// RegistrationChallenge returns the one-time message wallet must sign (EIP-191)
+// to register an agent without a bearer token. It is valid for ten minutes and
+// for one registration.
+func (c *Client) RegistrationChallenge(ctx context.Context, wallet string) (string, error) {
+	var out struct {
+		Message string `json:"message"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/agents/register/challenge", nil, map[string]any{"wallet": wallet}, nil, &out); err != nil {
+		return "", aiperr.Registration("Failed to get a registration challenge: "+err.Error(), "", "")
+	}
+	return out.Message, nil
+}
+
+// RegisterAgentWithKey registers an agent as the wallet behind privateKey. The
+// key signs a one-time message locally and never leaves this machine.
+func (c *Client) RegisterAgentWithKey(ctx context.Context, cfg types.AgentConfig, privateKey string) (map[string]any, error) {
+	wallet, err := auth.WalletFromPrivateKey(privateKey)
+	if err != nil {
 		return nil, err
 	}
-	return out, nil
-}
-
-// RegisterAgentGroup registers an agent group.
-func (c *Client) RegisterAgentGroup(ctx context.Context, group types.AgentGroupConfig) (map[string]any, error) {
-	regData := group.ToRegistrationMap()
-	var out map[string]any
-	if err := c.do(ctx, http.MethodPost, "/agents/groups/register", nil, regData, nil, &out); err != nil {
-		return nil, aiperr.Registration("Failed to register agent group: "+err.Error(), "", fmt.Sprintf("%v", regData["group_name"]))
+	message, err := c.RegistrationChallenge(ctx, wallet)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	if cfg.Signature, err = auth.SignMessage(privateKey, message); err != nil {
+		return nil, err
+	}
+	cfg.Message = message
+	return c.RegisterAgent(ctx, cfg, wallet, "")
 }
 
-// RunOptions configure a run/run-stream call.
+// RunOptions configure a run/run-stream call. Agent is an agent ID or handle;
+// without it the platform routes the request. ChainID defaults to 97. The run
+// belongs to the user identified by the client's token (see WithToken).
 type RunOptions struct {
 	Agent      string
 	DomainHint string
-	UserID     string
+	ChainID    int
 	Timeout    time.Duration
 }
 
@@ -270,15 +300,17 @@ func (c *Client) RunStream(ctx context.Context, objective string, opts RunOption
 	go func() {
 		defer close(out)
 
-		payload := map[string]any{"objective": objective}
-		if opts.Agent != "" {
-			payload["agent"] = opts.Agent
+		chainID := opts.ChainID
+		if chainID == 0 {
+			chainID = 97
 		}
+		payload := map[string]any{"message": objective, "chain_id": chainID}
 		if opts.DomainHint != "" {
 			payload["domain_hint"] = opts.DomainHint
 		}
-		if opts.UserID != "" {
-			payload["user_id"] = opts.UserID
+		path := "/invoke/stream"
+		if opts.Agent != "" {
+			path = "/invoke/" + url.PathEscape(opts.Agent) + "/stream"
 		}
 
 		streamTimeout := opts.Timeout
@@ -288,12 +320,14 @@ func (c *Client) RunStream(ctx context.Context, objective string, opts RunOption
 		streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
 		defer cancel()
 
-		req, err := c.newRequest(streamCtx, http.MethodPost, "/runs/stream", nil, payload, nil)
+		req, err := c.newRequest(streamCtx, http.MethodPost, path, nil, payload, nil)
 		if err != nil {
 			out <- StreamEvent{Err: err}
 			return
 		}
-		resp, err := c.http.Do(req)
+		// streamCtx is the deadline; the ordinary client timeout would cut a
+		// long stream short.
+		resp, err := (&http.Client{Transport: c.http.Transport}).Do(req)
 		if err != nil {
 			out <- StreamEvent{Err: aiperr.Execution("Task execution failed: "+err.Error(), "", "", "")}
 			return
@@ -349,8 +383,8 @@ func eventFromMap(data map[string]any) types.EventData {
 	return types.EventData{
 		EventType: eventType,
 		Payload:   payload,
-		Timestamp: getStr("timestamp"),
-		RunID:     getStr("runId"),
+		Timestamp: getStr("timestamp", "ts"),
+		RunID:     getStr("run_id", "runId"),
 	}
 }
 
@@ -381,7 +415,9 @@ func (c *Client) Run(ctx context.Context, objective string, opts RunOptions) (*t
 		if e.IsCompleted() {
 			result = e.Payload
 		} else if e.IsError() {
-			if m := e.Message(); m != "" {
+			if m, ok := e.Payload["error"].(string); ok && m != "" {
+				errMsg = m
+			} else if m := e.Message(); m != "" {
 				errMsg = m
 			} else {
 				errMsg = fmt.Sprintf("%v", e.Payload)
@@ -403,39 +439,9 @@ func (c *Client) Run(ctx context.Context, objective string, opts RunOptions) (*t
 	}, nil
 }
 
-// ListUsers lists registered users with pagination.
-func (c *Client) ListUsers(ctx context.Context, limit, offset int) (*types.PaginatedResponse, error) {
-	q := url.Values{"limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}}
-	var data struct {
-		Users  []types.UserInfo `json:"users"`
-		Total  int              `json:"total"`
-		Limit  int              `json:"limit"`
-		Offset int              `json:"offset"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/accounts/users", q, nil, nil, &data); err != nil {
-		return nil, err
-	}
-	items := make([]any, 0, len(data.Users))
-	for _, u := range data.Users {
-		items = append(items, u)
-	}
-	return &types.PaginatedResponse{Items: items, Total: data.Total, Limit: data.Limit, Offset: data.Offset}, nil
-}
-
-// RegisterUser registers a new user. When privateKey is set the key-based
-// endpoint is used.
-func (c *Client) RegisterUser(ctx context.Context, walletAddress, email, privateKey string, chainID int) (map[string]any, error) {
+// RegisterUser creates the user record for your own wallet (needs WithToken).
+func (c *Client) RegisterUser(ctx context.Context, walletAddress, email string) (map[string]any, error) {
 	var out map[string]any
-	if privateKey != "" {
-		if chainID == 0 {
-			chainID = 97
-		}
-		body := map[string]any{"wallet_address": walletAddress, "private_key": privateKey, "email": email, "chain_id": chainID}
-		if err := c.do(ctx, http.MethodPost, "/accounts/users/register-with-key", nil, body, nil, &out); err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
 	body := map[string]any{"wallet_address": walletAddress, "email": email}
 	if err := c.do(ctx, http.MethodPost, "/accounts/users/register", nil, body, nil, &out); err != nil {
 		return nil, err

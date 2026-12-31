@@ -37,7 +37,10 @@ type ExposeOptions struct {
 	Handle      string
 	// AutoRegister defaults to true; set DisableAutoRegister to opt out.
 	DisableAutoRegister bool
-	ViaGateway          bool
+	// Registrations are the results of platform.Client.RegisterAgent when you
+	// registered the agent yourself: polling needs their agent IDs and tokens.
+	Registrations []map[string]any
+	ViaGateway    bool
 
 	CostModel    *types.CostModel
 	Currency     string
@@ -132,29 +135,25 @@ func ExposeAsA2A(opts ExposeOptions, handler server.TextHandler, streamHandler s
 	if privyToken == "" {
 		privyToken = os.Getenv("PRIVY_TOKEN")
 	}
-	var signature, signedMessage string
+	var walletKey string
 	if privyToken == "" {
 		// Wallet-key mode: without a Bearer token the platform authenticates
-		// registration by recovering the wallet from an EIP-191 signature.
-		// Derive the owner address and sign the registration message locally
-		// from UNIBASE_WALLET_PRIVATE_KEY (env or cached config) — the key
-		// itself never leaves the machine.
+		// registration by a signature over a one-time message it issues. The
+		// server signs it locally at registration time with
+		// UNIBASE_WALLET_PRIVATE_KEY (env or cached config) — the key itself
+		// never leaves the machine.
 		if key := auth.LoadPrivateKey(); key != "" {
 			wallet, err := auth.WalletFromPrivateKey(key)
 			switch {
 			case err != nil:
 				log.Printf("wrappers: ignoring invalid UNIBASE_WALLET_PRIVATE_KEY: %v", err)
-			case resolvedUserID != "" && !strings.EqualFold(resolvedUserID, wallet):
+			case resolvedUserID != "" && !strings.EqualFold(strings.TrimPrefix(resolvedUserID, "user:"), wallet):
 				log.Printf("wrappers: UserID %s does not match the wallet derived from UNIBASE_WALLET_PRIVATE_KEY (%s); the platform will reject the registration", resolvedUserID, wallet)
 			default:
 				if resolvedUserID == "" {
 					resolvedUserID = wallet
 				}
-				signedMessage = "Create an AIP agent"
-				if signature, err = auth.SignMessage(key, signedMessage); err != nil {
-					log.Printf("wrappers: failed to sign registration message: %v", err)
-					signature, signedMessage = "", ""
-				}
+				walletKey = key
 			}
 		}
 	}
@@ -183,8 +182,7 @@ func ExposeAsA2A(opts ExposeOptions, handler server.TextHandler, streamHandler s
 			Description:  opts.Description,
 			UserID:       resolvedUserID,
 			PrivyToken:   privyToken,
-			Signature:    signature,
-			Message:      signedMessage,
+			WalletKey:    walletKey,
 			AIPEndpoint:  opts.AIPEndpoint,
 			EndpointURL:  opts.EndpointURL,
 			GatewayURL:   opts.GatewayURL,
@@ -198,7 +196,7 @@ func ExposeAsA2A(opts ExposeOptions, handler server.TextHandler, streamHandler s
 			JobOfferings: opts.JobOfferings,
 			JobResources: opts.JobResources,
 		}
-		serverOpts = append(serverOpts, server.WithRegistration(regConfig, autoRegister))
+		serverOpts = append(serverOpts, server.WithRegistration(regConfig, autoRegister), server.WithRegistrations(opts.Registrations...))
 	}
 
 	return server.New(card, taskHandler, opts.Host, opts.Port, serverOpts...)

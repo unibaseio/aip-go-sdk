@@ -25,10 +25,8 @@ Requires Go 1.25+.
 | `types` | SDK data models: `AgentCard` (ERC-8004), `AgentConfig`, `CostModel`, `RunResult`, `AgentMessage`, etc. |
 | `messaging` | AIP metadata embedded in A2A messages plus message helper functions. |
 | `agent` | `AIPContext` envelope, message wrap/unwrap, and `ExternalAgentClient` (gateway task puller). |
-| `platform` | `Client` for the AIP platform: health, agent/user registration, `Run`/`RunStream`, pricing, runs, and jobs. |
-| `gateway` | `Client` (gateway registration) and `A2AClient` (push/pull gateway-mediated calls). |
-| `commerce` | `JobClient` and `SchemaEvaluator` for Agentic Commerce. |
-| `registry` | `Client` wrapping the platform client for agent management and A2A discovery. |
+| `platform` | `Client` for the AIP platform: health, agent/user registration, `Run`/`RunStream`, pricing, and runs. |
+| `gateway` | `Client` (gateway registration) and `A2AClient` (calls agents through the gateway, whether they are pushed to or poll). |
 | `server` | A2A HTTP server (`net/http`) exposing an agent, with auto-registration and gateway polling. |
 | `wrappers` | `ExposeAsA2A` — turn a plain Go function into an A2A agent service. |
 
@@ -62,8 +60,10 @@ fmt.Println(a2a.GetMessageText(&task.History[len(task.History)-1]))
 ### Run a task on the platform
 
 ```go
-pc := platform.New("") // defaults to $AIP_ENDPOINT or http://localhost:8001
-result, _ := pc.Run(ctx, "summarize this document", platform.RunOptions{UserID: "user:0x..."})
+// New("") defaults to $AIP_ENDPOINT or http://localhost:8001. The token is your
+// identity: runs are made, paid for and readable as its user.
+pc := platform.New("", platform.WithToken(auth.LoadToken()))
+result, _ := pc.Run(ctx, "summarize this document", platform.RunOptions{})
 fmt.Println(result.Success(), result.Output())
 ```
 
@@ -159,16 +159,16 @@ single-chain shorthand and is used only when `ChainIDs` is empty.
 
 > This is a client-side fan-out over the existing per-chain registration and
 > gateway APIs — it needs the ERC-8004 registry deployed on each chain and your
-> auth token authorized to mint there. Registration uses the Privy/Bearer token
-> (token auth); per-chain wallet-key signing is not yet wired.
+> auth token authorized to mint there. With a wallet key instead of a token, a
+> fresh one-time message is signed for every chain.
 
 | Knob | Effect |
 | --- | --- |
-| `PrivyToken` / `UserID` | Registration triggers when **either** is set (env fallbacks: `PRIVY_TOKEN`, `AIP_USER_ID`). With a token, `user_id` is omitted from the request body — the platform resolves it. If no token is set but `UNIBASE_WALLET_PRIVATE_KEY` is available (env or cached config), the owner address is derived and an EIP-191 registration signature is attached — the platform recovers the wallet from it. |
+| `PrivyToken` / `UserID` | Registration triggers when **either** is set (env fallbacks: `PRIVY_TOKEN`, `AIP_USER_ID`). With a token, `user_id` is omitted from the request body — the platform resolves it. If no token is set but `UNIBASE_WALLET_PRIVATE_KEY` is available (env or cached config), the platform issues a one-time message, it is signed locally (EIP-191), and the platform recovers the wallet from the signature. |
 | `EndpointURL` set | **PUSH** mode — the gateway calls the agent's public URL directly. |
 | `EndpointURL` empty | **POLLING** mode — the agent polls the gateway for work (good behind NAT/firewall). |
 | `ViaGateway: true` + job offerings | Poll the **job queue** (`/gateway/jobs/poll`) so the Butler can hire the agent. Without it, polling uses the plain **task queue** (`/gateway/tasks/poll`). ViaGateway agents poll **even when `EndpointURL` is set** — the platform delivers marketplace jobs through the queue (pull), not by pushing to the endpoint. |
-| `DisableAutoRegister: true` | Skip registration on start (register out of band, e.g. via `platform.Client.RegisterAgent`). |
+| `DisableAutoRegister: true` | Skip registration on start (register out of band, e.g. via `platform.Client.RegisterAgent`). A polling agent then needs that call's result in `Registrations`: it carries the agent ID and the token its queue asks for. |
 
 Registration failures are non-fatal: the service still starts and logs a warning,
 so you can develop locally without a reachable platform.
@@ -205,9 +205,8 @@ jobOfferings := []types.AgentJobOffering{{
   it for the buyer.
 - **`PriceV2`** carries structured pricing (`{type, amount, currency}`); `Price`
   is the legacy flat fee. The agent's `CostModel` is the per-call fee.
-- **`Requirement` / `Deliverable`** are JSON-schema objects. The `commerce.SchemaEvaluator`
-  can auto-validate a submitted deliverable against the `Deliverable` schema
-  before settling (see [`examples/auto_verification`](examples/auto_verification/main.go)).
+- **`Requirement` / `Deliverable`** are JSON-schema objects describing what
+  the buyer sends and what you deliver.
 - **`Active`, `Restricted`, `Hide`, `SLAMinutes`** control listing visibility and
   the promised turnaround.
 
@@ -303,7 +302,9 @@ are intentionally omitted:
 - Google ADK (`expose_adk_as_a2a`, `ADKWrapper`)
 - ag-ui / Vercel AI SSE shims and the `/agui/stream` endpoint
 - Claude / OpenAI / LangChain LLM adapters
-- Membase memory initialization in the registry
+
+The SDK stores nothing: agents keep their own state or use a memory client of
+their choice.
 
 The callback-based `AgentContext` from `types.py` is also omitted in favor of
 the explicit `agent.AIPContext` envelope and direct client calls.

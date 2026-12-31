@@ -10,13 +10,15 @@
     {
       "name": "A2A",
       "endpoint": "http://localhost:8000/agents/prediction_market_demo",
+      "version": "1.0.0",
       "a2aSkills": [
         "YES/NO Probability"
       ]
     },
     {
       "name": "web",
-      "endpoint": "http://localhost:8000/agents/prediction_market_demo/"
+      "endpoint": "http://localhost:8000/agents/prediction_market_demo/",
+      "version": "1.0.0"
     }
   ],
   "registrations": [
@@ -110,7 +112,7 @@
       "active": true
     }
   ],
-  "jobResources": null,
+  "jobResources": [],
   "trustModels": [
     "feedback",
     "inference-validation",

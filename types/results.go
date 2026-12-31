@@ -41,6 +41,7 @@ const (
 	EventRunCompletedUnderscore          = "run_completed"
 	EventOrchestratorCompleted           = "orchestrator.completed"
 	EventOrchestratorCompletedUnderscore = "orchestrator_completed"
+	EventRunError                        = "run_error"
 	EventRunFailed                       = "run.failed"
 	EventOrchestratorError               = "orchestrator.error"
 	EventError                           = "error"
@@ -59,6 +60,7 @@ var (
 		EventOrchestratorCompletedUnderscore: true,
 	}
 	errorEventTypes = map[string]bool{
+		EventRunError:          true,
 		EventRunFailed:         true,
 		EventOrchestratorError: true,
 		EventError:             true,

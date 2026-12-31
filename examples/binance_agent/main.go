@@ -25,7 +25,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/unibaseio/aip-go-sdk/examples/internal/exauth"
+	"github.com/unibaseio/aip-go-sdk/auth"
 	"github.com/unibaseio/aip-go-sdk/platform"
 	"github.com/unibaseio/aip-go-sdk/types"
 	"github.com/unibaseio/aip-go-sdk/wrappers"
@@ -235,13 +235,10 @@ func main() {
 
 	fmt.Printf("Agent SDK Startup Guide — Binance Price Agent (mode=%s)\n", mode)
 
-	token, wallet, err := exauth.EnsureAuth(ctx)
+	token, _, err := auth.EnsureAuth(ctx)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "auth error:", err)
 		os.Exit(1)
-	}
-	if wallet == "" {
-		wallet = getenv("MEMBASE_ACCOUNT", "0x5ea13664c5ce67753f208540d25b913788aa3daa")
 	}
 
 	aipEndpoint := getenv("AIP_ENDPOINT", "https://api.aip.unibase.com")
@@ -261,7 +258,9 @@ func main() {
 	costBase := 0.0
 	costModel := &types.CostModel{BaseCallFee: &costBase}
 
-	// Manual modes register explicitly before starting the service.
+	// Manual modes register explicitly before starting the service, and hand the
+	// result over: it carries the token the polling modes need.
+	var registrations []map[string]any
 	if manual {
 		fmt.Println("Manual registration: POST /agents/register")
 		cfg := types.AgentConfig{
@@ -271,10 +270,19 @@ func main() {
 			Metadata:     map[string]any{"chain_id": 97, "author": "Unibase Demo"},
 			JobOfferings: jobOfferings(), JobResources: jobResources(),
 		}
-		if _, err := platform.New(aipEndpoint).RegisterAgent(ctx, cfg, wallet, token); err != nil {
+		client := platform.New(aipEndpoint)
+		var result map[string]any
+		var err error
+		if token != "" {
+			result, err = client.RegisterAgent(ctx, cfg, "", token)
+		} else {
+			result, err = client.RegisterAgentWithKey(ctx, cfg, auth.LoadPrivateKey())
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "registration failed:", err)
 			os.Exit(1)
 		}
+		registrations = append(registrations, result)
 	}
 
 	agent := &BinancePriceAgent{http: &http.Client{Timeout: 10 * time.Second}}
@@ -286,13 +294,13 @@ func main() {
 		Host:                "0.0.0.0",
 		Port:                port,
 		Skills:              skills(),
-		UserID:              "user:" + strings.TrimPrefix(wallet, "user:"),
 		PrivyToken:          token,
 		AIPEndpoint:         aipEndpoint,
 		GatewayURL:          gatewayURL,
 		EndpointURL:         endpointURL,
 		ViaGateway:          polling, // job-queue discovery for private agents
 		DisableAutoRegister: manual,
+		Registrations:       registrations,
 		CostModel:           costModel,
 		ChainID:             97,
 		JobOfferings:        jobOfferings(),
