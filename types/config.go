@@ -156,9 +156,10 @@ type AgentConfig struct {
 	Message   string `json:"message,omitempty"`
 }
 
-// Price returns the primary price (base_call_fee), defaulting to 0.001.
+// Price returns the primary price (base_call_fee): 0.001 when unset, and 0 makes
+// the agent free.
 func (c AgentConfig) Price() float64 {
-	if c.CostModel.BaseCallFee != nil && *c.CostModel.BaseCallFee != 0 {
+	if c.CostModel.BaseCallFee != nil {
 		return *c.CostModel.BaseCallFee
 	}
 	return 0.001
