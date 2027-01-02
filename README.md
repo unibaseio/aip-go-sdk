@@ -9,10 +9,10 @@ platform, poll a gateway for work).
 ## Install
 
 ```sh
-go get github.com/unibaseio/aip-go-sdk
+go get github.com/unibaseio/aip-go-sdk@latest
 ```
 
-Requires Go 1.25+.
+Requires Go 1.25+. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Packages
 
