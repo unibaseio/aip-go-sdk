@@ -11,16 +11,18 @@
       {
         "name": "A2A",
         "endpoint": "http://localhost:8000/agents/prediction_market_demo",
+        "version": "1.0.0",
         "a2aSkills": [
           "YES/NO Probability"
         ]
       },
       {
         "name": "web",
-        "endpoint": "http://localhost:8000/agents/prediction_market_demo/"
+        "endpoint": "http://localhost:8000/agents/prediction_market_demo/",
+        "version": "1.0.0"
       }
     ],
-    "registrations": null,
+    "registrations": [],
     "supportedTrust": [
       "reputation",
       "crypto-economic",
@@ -106,7 +108,7 @@
         "active": true
       }
     ],
-    "jobResources": null,
+    "jobResources": [],
     "trustModels": [
       "feedback",
       "inference-validation",
@@ -118,7 +120,7 @@
     "base_call_fee": 0.0015,
     "custom_fees": {}
   },
-  "endpoint_url": "",
+  "endpoint_url": null,
   "handle": "prediction_market_demo",
   "jobOfferings": [
     {

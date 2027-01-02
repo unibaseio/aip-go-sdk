@@ -3,6 +3,8 @@
 // camelCase keys defined by the spec).
 package types
 
+import "encoding/json"
+
 // AgentService is a service endpoint defined in an Agent Card.
 type AgentService struct {
 	Name      string   `json:"name"`
@@ -104,6 +106,22 @@ type AgentCard struct {
 	JobOfferings       []AgentJobOffering  `json:"jobOfferings"`
 	JobResources       []AgentJobResource  `json:"jobResources"`
 	TrustModels        []string            `json:"trustModels"`
+}
+
+// MarshalJSON writes empty lists as [], never null: readers of the card (the
+// platform, the Python SDK) expect lists there and reject null.
+func (c AgentCard) MarshalJSON() ([]byte, error) {
+	type plain AgentCard
+	c.Services = orEmpty(c.Services)
+	c.Registrations = orEmpty(c.Registrations)
+	c.SupportedTrust = orEmpty(c.SupportedTrust)
+	c.DefaultInputModes = orEmpty(c.DefaultInputModes)
+	c.DefaultOutputModes = orEmpty(c.DefaultOutputModes)
+	c.Skills = orEmpty(c.Skills)
+	c.JobOfferings = orEmpty(c.JobOfferings)
+	c.JobResources = orEmpty(c.JobResources)
+	c.TrustModels = orEmpty(c.TrustModels)
+	return json.Marshal(plain(c))
 }
 
 // AgentCardType is the ERC-8004 standard type identifier for agent cards.

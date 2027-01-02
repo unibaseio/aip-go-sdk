@@ -22,20 +22,3 @@ type AgentIdentity struct {
 	WalletAddress string         `json:"wallet_address,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
-
-// MemoryRecord represents a stored memory entry.
-type MemoryRecord struct {
-	SessionID string         `json:"session_id"`
-	AgentID   string         `json:"agent_id"`
-	Content   map[string]any `json:"content"`
-	Timestamp float64        `json:"timestamp"`
-	Metadata  map[string]any `json:"metadata,omitempty"`
-}
-
-// DAUploadResult describes the outcome of a data-availability upload.
-type DAUploadResult struct {
-	TransactionHash string  `json:"transaction_hash"`
-	DAURL           string  `json:"da_url"`
-	Size            int     `json:"size"`
-	Timestamp       float64 `json:"timestamp"`
-}

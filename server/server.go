@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,10 +35,9 @@ type RegistrationConfig struct {
 	Description string
 	UserID      string
 	PrivyToken  string
-	// Token-less registration auth: an EIP-191 signature over Message; the
-	// platform recovers the wallet address from it (see auth.SignMessage).
-	Signature    string
-	Message      string
+	// WalletKey registers without a token: it signs, locally, a one-time message
+	// from the platform for every chain. The key never leaves this machine.
+	WalletKey    string
 	AIPEndpoint  string
 	EndpointURL  string
 	GatewayURL   string
@@ -69,6 +69,7 @@ func (c *RegistrationConfig) chainList() []int {
 type chainReg struct {
 	chainID int
 	agentID string
+	token   string // X-Agent-Token for this agent's gateway queue
 }
 
 // Server is an A2A-compliant server exposing a single agent.
@@ -117,6 +118,26 @@ func WithRegistration(cfg *RegistrationConfig, autoRegister bool) Option {
 	return func(s *Server) {
 		s.registrationConfig = cfg
 		s.autoRegister = autoRegister
+	}
+}
+
+// WithRegistrations hands the server registrations made elsewhere (the results of
+// platform.Client.RegisterAgent), so it can poll the gateway for them.
+func WithRegistrations(results ...map[string]any) Option {
+	return func(s *Server) {
+		for _, result := range results {
+			agentID, _ := result["agent_id"].(string)
+			if agentID == "" {
+				continue
+			}
+			token, _ := result["gateway_token"].(string)
+			// chain-scoped agent IDs start with the chain: 56:0x…:7
+			chainID, _ := strconv.Atoi(strings.SplitN(agentID, ":", 2)[0])
+			s.registrations = append(s.registrations, chainReg{chainID: chainID, agentID: agentID, token: token})
+		}
+		if len(s.registrations) > 0 {
+			s.agentID = s.registrations[0].agentID
+		}
 	}
 }
 

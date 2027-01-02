@@ -57,11 +57,15 @@ func (s *Server) registerWithAIP(ctx context.Context) {
 			JobOfferings: cfg.JobOfferings,
 			JobResources: cfg.JobResources,
 			ChainID:      chainID,
-			Signature:    cfg.Signature,
-			Message:      cfg.Message,
 		}
 		logger.Infof("Registering agent with AIP platform at %s (handle %s, chain %d)", endpoint, cfg.Handle, chainID)
-		result, err := client.RegisterAgent(ctx, agentConfig, cfg.UserID, cfg.PrivyToken)
+		var result map[string]any
+		var err error
+		if cfg.PrivyToken == "" && cfg.WalletKey != "" {
+			result, err = client.RegisterAgentWithKey(ctx, agentConfig, cfg.WalletKey)
+		} else {
+			result, err = client.RegisterAgent(ctx, agentConfig, cfg.UserID, cfg.PrivyToken)
+		}
 		if err != nil {
 			logger.Warnf("AIP registration failed on chain %d (skipping): %v", chainID, err)
 			continue
@@ -70,7 +74,8 @@ func (s *Server) registerWithAIP(ctx context.Context) {
 		if agentID == "" {
 			agentID = fmt.Sprintf("%d:erc8004:%s", chainID, cfg.Handle)
 		}
-		regs = append(regs, chainReg{chainID: chainID, agentID: agentID})
+		token, _ := result["gateway_token"].(string)
+		regs = append(regs, chainReg{chainID: chainID, agentID: agentID, token: token})
 		logger.Infof("Agent registered on chain %d: %s", chainID, agentID)
 	}
 
@@ -82,38 +87,34 @@ func (s *Server) registerWithAIP(ctx context.Context) {
 	s.mu.Unlock()
 }
 
-// startPolling launches the gateway polling loops. In job-queue mode it starts
-// one loop per registered chain (each chain has its own chain-scoped agent ID
-// and job queue); in task-queue mode it starts a single loop keyed by handle.
+// startPolling launches one gateway polling loop per registered chain: each
+// registration has its own agent ID, queue and token. Without a registration
+// there is no token, so the gateway will normally refuse; a single loop keyed by
+// handle is still started for local development.
 func (s *Server) startPolling(ctx context.Context) {
 	cfg := s.registrationConfig
 	if cfg == nil {
 		return
 	}
 	useJobQueue := len(cfg.JobOfferings) > 0 || cfg.ViaGateway
-	if !useJobQueue {
-		go s.pollLoop(ctx, cfg.Handle, 0, false)
-		return
-	}
 
 	s.mu.Lock()
 	regs := append([]chainReg(nil), s.registrations...)
 	s.mu.Unlock()
 
-	// No successful registration (registration disabled or failed on every
-	// chain): fall back to a single loop keyed by handle, as before.
 	if len(regs) == 0 {
-		go s.pollLoop(ctx, cfg.Handle, 0, true)
-		return
+		logger.Warnf("Agent is not registered with AIP: the gateway will refuse to hand it work")
+		regs = []chainReg{{agentID: cfg.Handle}}
 	}
 	for _, r := range regs {
-		go s.pollLoop(ctx, r.agentID, r.chainID, true)
+		go s.pollLoop(ctx, r, useJobQueue)
 	}
 }
 
 // pollLoop polls the gateway for jobs (job queue) or tasks (task queue) for a
-// single agent ID, mirroring the Python loop. chainID is 0 when not applicable.
-func (s *Server) pollLoop(ctx context.Context, pollAgent string, chainID int, useJobQueue bool) {
+// single registration, mirroring the Python loop.
+func (s *Server) pollLoop(ctx context.Context, reg chainReg, useJobQueue bool) {
+	pollAgent, chainID := reg.agentID, reg.chainID
 	cfg := s.registrationConfig
 	gatewayURL := cfg.GatewayURL
 	pollInterval := 3 * time.Second
@@ -129,7 +130,7 @@ func (s *Server) pollLoop(ctx context.Context, pollAgent string, chainID int, us
 		logger.Infof("Starting Gateway TASK-QUEUE polling loop for agent %s", pollAgent)
 	}
 
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	httpClient := &http.Client{Timeout: 30 * time.Second, Transport: agentToken(reg.token)}
 	for {
 		select {
 		case <-ctx.Done():
@@ -147,6 +148,9 @@ func (s *Server) pollLoop(ctx context.Context, pollAgent string, chainID int, us
 			continue
 		}
 		if resp.StatusCode != 200 {
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				logger.Warnf("Gateway poll for %s refused: HTTP %d", pollAgent, resp.StatusCode)
+			}
 			resp.Body.Close()
 			sleep(ctx, pollInterval)
 			continue
@@ -195,8 +199,9 @@ func (s *Server) processGatewayJob(ctx context.Context, client *http.Client, job
 		errMsg = err.Error()
 	}
 	body := jobCompletionBody(jobID, jobData["agent_id"], resultPayload, chainID, errMsg)
-	postJSON(ctx, client, completeEndpoint, body)
-	logger.Infof("Job %s completed and result submitted to job queue (chain %d)", jobID, chainID)
+	if postJSON(ctx, client, completeEndpoint, body) {
+		logger.Infof("Job %s completed and result submitted to job queue (chain %d)", jobID, chainID)
+	}
 }
 
 // jobCompletionBody builds the POST /gateway/jobs/complete request body. When
@@ -251,23 +256,43 @@ func (s *Server) processGatewayTask(ctx context.Context, client *http.Client, ta
 		body["error"] = err.Error()
 		delete(body, "result")
 	}
-	postJSON(ctx, client, completeEndpoint, body)
-	logger.Infof("Task %s completed and result submitted", taskID)
+	if postJSON(ctx, client, completeEndpoint, body) {
+		logger.Infof("Task %s completed and result submitted", taskID)
+	}
 }
 
-func postJSON(ctx context.Context, client *http.Client, urlStr string, body any) {
+// agentToken is an http.RoundTripper that proves to the gateway which agent is
+// polling and reporting.
+type agentToken string
+
+func (t agentToken) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("X-Agent-Token", string(t))
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// postJSON hands a result back to the gateway and says so when it is refused.
+func postJSON(ctx context.Context, client *http.Client, urlStr string, body any) bool {
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(b))
 	if err != nil {
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Errorf("Failed to submit result: %v", err)
-		return
+		return false
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		reason, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		logger.Errorf("Gateway refused the result (HTTP %d): %s", resp.StatusCode, reason)
+		return false
+	}
+	return true
 }
 
 func sleep(ctx context.Context, d time.Duration) {

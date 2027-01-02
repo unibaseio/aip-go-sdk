@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/unibaseio/aip-go-sdk/auth"
 	"github.com/unibaseio/aip-go-sdk/platform"
 )
 
@@ -21,10 +22,15 @@ func getenv(key, def string) string {
 
 func main() {
 	aipEndpoint := getenv("AIP_ENDPOINT", "http://localhost:8001")
-	userID := "user:0x5eA13664c5ce67753f208540d25B913788Aa3DaA"
-
-	client := platform.New(aipEndpoint)
 	ctx := context.Background()
+
+	// Agents are called as you: the platform reads your identity from this token.
+	token := auth.LoadToken()
+	if token == "" {
+		fmt.Println("Set UNIBASE_PROXY_AUTH, or sign in once with auth.InteractiveAuth")
+		os.Exit(1)
+	}
+	client := platform.New(aipEndpoint, platform.WithToken(token))
 
 	fmt.Println("AIP Client Examples")
 	fmt.Printf("Endpoint: %s\n\n", aipEndpoint)
@@ -35,18 +41,17 @@ func main() {
 	}
 	fmt.Println("Platform is healthy")
 
-	callWeatherAgent(ctx, client, userID)
-	callCalculatorAgent(ctx, client, userID)
-	streamAgentEvents(ctx, client, userID)
-	autoRouteRequest(ctx, client, userID)
+	callWeatherAgent(ctx, client)
+	callCalculatorAgent(ctx, client)
+	streamAgentEvents(ctx, client)
+	autoRouteRequest(ctx, client)
 }
 
 // Example 1: call a public agent by handle.
-func callWeatherAgent(ctx context.Context, client *platform.Client, userID string) {
+func callWeatherAgent(ctx context.Context, client *platform.Client) {
 	fmt.Println("\n=== Example 1: Public Weather Agent ===")
 	result, err := client.Run(ctx, "What's the weather in Tokyo?", platform.RunOptions{
 		Agent:   "weather_public",
-		UserID:  userID,
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
@@ -57,11 +62,10 @@ func callWeatherAgent(ctx context.Context, client *platform.Client, userID strin
 }
 
 // Example 2: call a private agent by handle.
-func callCalculatorAgent(ctx context.Context, client *platform.Client, userID string) {
+func callCalculatorAgent(ctx context.Context, client *platform.Client) {
 	fmt.Println("\n=== Example 2: Private Calculator Agent ===")
 	result, err := client.Run(ctx, "Calculate 25 * 4 + 10", platform.RunOptions{
 		Agent:   "calculator_private",
-		UserID:  userID,
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {
@@ -72,11 +76,10 @@ func callCalculatorAgent(ctx context.Context, client *platform.Client, userID st
 }
 
 // Example 3: stream events in real time.
-func streamAgentEvents(ctx context.Context, client *platform.Client, userID string) {
+func streamAgentEvents(ctx context.Context, client *platform.Client) {
 	fmt.Println("\n=== Example 3: Streaming Events ===")
 	for ev := range client.RunStream(ctx, "Calculate 50 * 2", platform.RunOptions{
-		Agent:  "calculator_private",
-		UserID: userID,
+		Agent: "calculator_private",
 	}) {
 		if ev.Err != nil {
 			fmt.Println("stream error:", ev.Err)
@@ -87,10 +90,8 @@ func streamAgentEvents(ctx context.Context, client *platform.Client, userID stri
 		switch ev.Event.EventType {
 		case "agent_invoked":
 			fmt.Printf("  -> Agent started: %v\n", ev.Event.Payload["agent"])
-		case "payment.settled":
+		case "payment_settled":
 			fmt.Printf("  -> Payment: $%v USD\n", ev.Event.Payload["amount"])
-		case "memory_uploaded":
-			fmt.Printf("  -> Memory: %v\n", ev.Event.Payload["operation"])
 		case "agent_completed":
 			fmt.Println("  -> Agent completed")
 		}
@@ -102,10 +103,10 @@ func streamAgentEvents(ctx context.Context, client *platform.Client, userID stri
 }
 
 // Example 4: let the platform auto-select the best agent (no Agent set).
-func autoRouteRequest(ctx context.Context, client *platform.Client, userID string) {
+func autoRouteRequest(ctx context.Context, client *platform.Client) {
 	fmt.Println("\n=== Example 4: Auto-routing ===")
 	for _, objective := range []string{"What is 144 divided by 12?", "How's the weather in Paris?"} {
-		result, err := client.Run(ctx, objective, platform.RunOptions{UserID: userID, Timeout: 30 * time.Second})
+		result, err := client.Run(ctx, objective, platform.RunOptions{Timeout: 30 * time.Second})
 		if err != nil {
 			fmt.Println("error:", err)
 			continue

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/unibaseio/aip-go-sdk/auth"
 	"github.com/unibaseio/aip-go-sdk/types"
 	"github.com/unibaseio/aip-go-sdk/wrappers"
 )
@@ -64,7 +65,13 @@ func titleCase(s string) string {
 }
 
 func main() {
-	userWallet := getenv("MEMBASE_ACCOUNT", "0x5ea13664c5ce67753f208540d25b913788aa3daa")
+	// Registering needs a credential: a token or a wallet key (see the auth
+	// package). The first run asks for one; ExposeAsA2A uses the key by itself.
+	token, _, err := auth.EnsureAuth(context.Background())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "auth error:", err)
+		os.Exit(1)
+	}
 	aipEndpoint := getenv("AIP_ENDPOINT", "http://localhost:8001")
 	gatewayURL := getenv("GATEWAY_URL", "http://localhost:8080")
 	host := getenv("AGENT_HOST", "0.0.0.0")
@@ -93,7 +100,7 @@ func main() {
 		Host:        host,
 		Port:        port,
 		Skills:      skills,
-		UserID:      "user:" + userWallet,
+		PrivyToken:  token,
 		AIPEndpoint: aipEndpoint,
 		GatewayURL:  gatewayURL,
 		Handle:      "weather_public",
